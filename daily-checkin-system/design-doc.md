@@ -1,506 +1,386 @@
 ---
-title: 微信小程序自动签到技术方案
+title: 每日自动签到系统技术方案
 date: 2026-04-21
-last_updated: 2026-04-22
-status: draft
+last_updated: 2026-04-28
+status: implemented
 tags:
   - design
   - automation
-  - wechat
+  - api-replay
+  - daily-checkin
 aliases:
   - daily-checkin-design
 ---
 
-# 微信小程序自动签到技术方案
+# 每日自动签到系统技术方案
 
 > [!note]
-> 当前阶段只做方案设计，不做代码实现。本文基于 [[prd]]，重点给出技术选型、架构边界、仓库规划和实施建议。后续如有多轮需求变更，以持续更新本文件为准。
+> 本文已按当前实际实现更新。早期设计曾把 Android UI 自动化作为首期主方案，但龙湖签到接口已通过跨天回放验证，因此当前落地方案切换为 **API replay + cron + watchdog**。
 
 > [!info]
-> 接口回放 PoC、抓包步骤和当前实测结论已拆分到 [[api-replay-poc-guide]]，本文只保留设计内容。
+> 抓包步骤、实测响应和运行操作细节见 [[api-replay-poc-guide]] 与 [[daily-runbook]]。本文只描述当前系统设计、选型边界和后续演进判断。
 
 ## 1. 需求摘要
 
 - 目标：实现一个无独立图形界面的自动化程序，按日执行微信小程序签到。
-- 当前范围：仅支持微信小程序，不覆盖 App、网页、支付宝小程序等其他平台。
-- 示例场景：`龙湖天街` 小程序内，进入“会员”页面后点击“去签到”完成签到。
-- 输出结果：每日签到成功/失败状态、关键日志、必要截图证据、失败告警。
+- 当前落地场景：龙湖天街小程序每日签到。
+- 当前执行方式：复用真实抓包得到的请求，在本地定时回放。
+- 输出结果：每日签到成功/失败状态、关键日志、本地状态文件、必要时的 macOS 通知。
+- 安全边界：仅用于个人账号，不做批量化、不高频调用、不自动处理验证码、短信、人脸等高风险验证。
 
-## 2. 设计原则
+## 2. 当前实测结论
 
-- 不做管理后台，不做可视化界面，优先 CLI + 配置文件 + 定时执行。
-- 优先选择对第三方小程序侵入最小、可维护性更高的方案。
-- 首期先保证单账号、单设备、单小程序可跑通，再考虑扩展能力。
-- 场景配置和执行引擎分离，避免每新增一个小程序就改核心代码。
+龙湖签到链路中，`/lmarketing-task-api-mvc-prod/openapi/task/v1/signature/clock` 已验证是可重放的签到动作接口。
 
-## 3. 约束与关键判断
+已验证事实：
 
-- 微信小程序运行在微信容器内，没有面向第三方线上小程序的稳定官方自动化接口。
-- 直接调用小程序后端接口，通常会遇到登录态、签名、风控、接口变更等问题。
-- 用户明确不需要图形界面，因此方案应以“自动执行”而不是“人工操作辅助”作为核心。
-- iOS 自动化限制更多，首选 Android 设备或 Android 模拟器作为执行环境。
-- iPhone 方案理论上可行，但通常依赖 `Appium + XCUITest + WebDriverAgent`，需要 Mac、Xcode、开发者签名和真机调试能力。
-- 对微信这类第三方 App，iPhone 不能按“官方无头接口”来设计，只能按“真机 UI 自动化”来设计。
-- 微信 Mac 版虽然可以打开部分小程序，但桌面端入口、页面结构和可用能力不一定与移动端一致。
-- macOS 桌面自动化通常依赖辅助功能权限和前台窗口控制，不是真正意义上的 headless 运行。
-- 首次微信登录、异常风控、人机验证不建议自动化处理，需保留人工介入点。
+- `page-info` 可用于查询当天签到状态。
+- `clock` 可触发签到动作。
+- 当天已签到后重复调用 `clock` 返回已处理状态，不会重复发奖。
+- 使用前一天抓包得到的请求，次日未手动签到前直接回放成功。
+- `page-info` 中当天 `sign_status=20` 或 `day_received_rewards` 非空，可作为已签到判断依据。
+
+当前判断：
+
+- 对龙湖当前活动，API replay 路线已经满足首期自动化目标。
+- token/cookie 和风控 token 的长期有效期仍需继续观察。
+- 一旦登录态或风控参数频繁失效，系统会退化为“半自动刷新抓包 + 自动执行”，再考虑切换到 UI 自动化。
+
+## 3. 设计原则
+
+- 优先保持系统小而可排查，不引入后台服务和数据库。
+- 签到前先查询状态，已签到时不调用动作接口。
+- 敏感登录态只放在仓库外，本仓库只保存脱敏工具和通用逻辑。
+- 本地配置与历史 session 文档可保留机器路径，但必须通过 `.gitignore` 排除。
+- 定时任务只负责触发，业务幂等由 `page-info` 预检查和服务端幂等共同保证。
+- 失败时优先通知人工刷新登录态，不尝试绕过验证码或风控验证。
 
 ## 4. 技术路线对比
 
-| 方案 | 核心思路 | 可行性 | 维护成本 | 风险 | 结论 |
+| 方案 | 核心思路 | 当前可行性 | 维护成本 | 风险 | 当前结论 |
 | --- | --- | --- | --- | --- | --- |
-| A. API 回放 | 抓包后直接请求签到接口 | 中低 | 高 | 登录态、签名、风控、接口频繁变化 | 不建议作为首期主方案 |
-| B. Android 无界面 UI 自动化 | 通过 Android 设备驱动微信，按页面路径点击完成签到 | 高 | 中 | UI 变化、识别误差、设备稳定性 | 推荐作为首期主方案 |
-| C. 混合方案 | 日常走 API，异常时回退到 UI 自动化 | 中 | 高 | 体系复杂，调试成本高 | 适合作为二期优化 |
-| D. macOS 桌面 UI 自动化 | 在 Mac 上驱动微信桌面版小程序完成签到 | 中 | 中高 | 依赖辅助功能、窗口焦点、页面差异、非真正无头 | 可作为无 Android 前提下的备选方案 |
-| E. iPhone 真机 UI 自动化 | 用 iPhone 真机驱动微信，按移动端真实路径完成签到 | 中 | 高 | 搭建复杂、签名要求高、真机限制多 | 可行但不作为首选 |
+| A. API 回放 | 抓包后保存可重放请求，本地定时调用接口 | 已验证 | 中 | 登录态、风控 token、活动参数失效 | 当前主方案 |
+| B. Android UI 自动化 | 通过 Android 设备驱动微信完成真实点击 | 可行但未实现 | 中高 | UI 变化、设备稳定性、OCR 误点 | 备选方案 |
+| C. macOS 桌面 UI 自动化 | 驱动 Mac 微信或桌面窗口点击 | 未实现 | 高 | 前台窗口、辅助功能权限、桌面版小程序差异 | 低优先级备选 |
+| D. iPhone 真机 UI 自动化 | Appium/XCUITest 驱动 iPhone 微信 | 可行但复杂 | 高 | 签名、WDA、开发者模式、系统限制 | 不作为首期方案 |
+| E. 混合方案 | 日常 API replay，失效后 UI 自动化刷新或补偿 | 未来可做 | 高 | 两套系统都要维护 | 二期再评估 |
 
 补充判断：
 
-- 不推荐浏览器自动化：微信小程序不是标准网页场景，Selenium/Playwright 无法直接覆盖真实运行环境。
-- 不推荐依赖微信开发者工具自动化：更适合自研小程序测试，不适合第三方线上小程序签到。
-
-### 4.1 参考案例：`autosign`
-
-`autosign` 这个案例值得参考，但它的路线和本文当前主方案不同。
-
-从仓库内容判断：
-
-- 该仓库本身是一个微信小程序工程，而不是 Mac 桌面自动化脚本。
-- `README.md` 的核心描述是：先抓取签到请求，再把请求加入 `CRON` 自动执行。
-- `pages/http/http.js` 提供了 `url`、`data`、`header`、`cookies` 等输入项，说明它的核心是“手工录入并测试请求”。
-- `pages/task/task.js` 会把这些请求参数提交到后端创建定时任务。
-- `common/js/curl.js` 显示它依赖 `https://autosign.qdapi.com` 作为后端服务。
-
-结论：
-
-- `autosign` 更接近 **接口回放 + 定时任务平台**，不是 “Mac 微信上点按钮”的桌面自动化方案。
-- 它能说明一件事：**对于部分小程序，抓签到请求后定时重放是可行的**。
-- 但它也暴露了这条路线的问题：依赖手工抓包、请求参数维护、Cookie/Header 管理，以及未开源后端。
-- 因此它适合作为“接口路线的参考样例”，不适合作为本方案的直接落地模板。
+- 浏览器自动化不适合当前问题，因为微信小程序不是标准网页运行环境。
+- 微信开发者工具也不适合第三方线上小程序的个人签到自动化。
+- `autosign` 类项目说明接口回放对部分小程序可行，但也证明登录态和请求参数维护是主要成本。
 
 ## 5. 推荐技术选型
 
-### 5.1 结论
+### 5.1 当前最终选型
 
-首期推荐采用 **Android 无界面 UI 自动化方案**。如果明确不希望使用 Android 执行环境，则次优备选是 **macOS 桌面 UI 自动化方案**。
+当前实际选型是：
 
-Android 主方案技术栈建议如下：
+- 编程语言：`Python 3`
+- HTTP 执行：Python 标准库 `urllib`
+- 请求来源：从 HAR 提取出的 replay request JSON
+- 请求存放：仓库外 `/tmp/longfor-clock-request.json` 和 `/tmp/longfor-page-info-request.json`
+- 调度方式：系统 `cron`
+- 主执行入口：`scripts/run_longfor_checkin.sh`
+- 业务执行器：`scripts/longfor_checkin.py`
+- 请求重放工具：`scripts/replay_request.py`
+- HAR 提取工具：`scripts/extract_har_request.py`
+- watchdog：`scripts/watch_longfor_cron.py` + `scripts/check_longfor_cron_health.sh`
+- 状态文件：`var/longfor-checkin-state.json`
+- 日志：`/tmp/longfor-checkin.log` 和 `/tmp/longfor-checkin-watchdog.log`
+- 通知：可选 macOS notification，通过 `osascript` 调用
+- 测试：`unittest`
 
-- 编程语言：`Python 3.11+`
-- 设备控制：`adb` + `uiautomator2`
-- 页面识别：优先使用文本/控件选择器，无法稳定定位时回退到 `PaddleOCR + OpenCV`
-- 调度方式：系统 `cron` 调起 CLI 命令
-- 配置格式：`YAML`
-- 运行记录：`SQLite` + 本地截图文件
-- 告警方式：失败后通过 `Webhook/飞书/邮件` 发送通知
+当前明确不使用：
+
+- 不使用 `adb`、`uiautomator2`、`Appium`。
+- 不使用 OCR、截图归档或设备控制层。
+- 不使用 `SQLite`，只用一个本地 JSON state 文件。
+- 不使用 `YAML` 场景配置，当前只有一个固定 Longfor 场景。
+- 不引入 `requests` 或 `httpx`，避免额外依赖。
 
 ### 5.2 选择理由
 
-1. 符合“无独立 GUI”的要求，只需要命令行和定时任务即可运行。
-2. 不依赖小程序内部接口逆向，能显著降低因签名和协议变更导致的维护成本。
-3. 更接近真实用户操作路径，适合签到这类低频、固定流程的自动化任务。
-4. 可以把每个小程序的操作步骤做成配置，逐步扩展到更多签到目标。
+1. 已经用真实请求验证跨天可重放，API replay 能满足当前场景。
+2. 相比 UI 自动化，不需要准备 Android/iPhone 设备，不依赖前台窗口。
+3. 执行链路短，只有本地脚本、`cron`、两个请求 JSON 和日志文件。
+4. 签到前先查状态，减少对动作接口的调用，行为更可控。
+5. 脚本只依赖 Python 标准库，更适合长期放在个人机器上跑。
 
-### 5.3 是否需要 Android 机器
+### 5.3 主要代价
 
-结论：
+- 需要手动抓包并维护登录态。
+- token/cookie 或风控 token 过期后，需要人工刷新小程序登录态并重新导出 HAR。
+- 活动接口、`activity_no` 或响应结构变化时，需要重新分析请求。
+- 该方案对每个小程序都需要单独验证，不能天然泛化。
 
-- 如果采用本文当前推荐的主方案，则**需要 Android 执行环境**。
-- 这里的“需要”指的是需要一个能运行微信并可被自动化控制的 Android 环境，**不一定必须是单独采购的实体 Android 手机**。
-
-可选形态：
-
-- 推荐：实体 Android 手机
-  - 稳定性最好，和真实使用环境最接近。
-  - 适合首期验证和长期定时执行。
-- 可选：Android 模拟器
-  - 可以跑在现有电脑上，不一定需要额外硬件。
-  - 但微信兼容性、OCR 精度、窗口焦点和设备稳定性通常不如真机。
-- 可选：云手机/远程 Android 设备
-  - 适合长期托管运行。
-  - 但会增加成本、网络依赖和运维复杂度。
-
-如果完全不希望依赖 Android 环境，则需要把主路线切换为接口回放或其他非 UI 自动化方案，但这会显著提高逆向、风控和维护成本，不再是本文当前的推荐方向。
-
-### 5.4 不使用 Android 时的推荐选项
-
-如果前提是“优先复用现有 Mac，不额外准备 Android 设备”，则建议采用 **macOS 桌面 UI 自动化 PoC**，技术栈建议如下：
-
-- 编程语言：`Python 3.11+`
-- 桌面控制：`AppleScript/System Events` 或 `Hammerspoon`
-- 图像定位：`PaddleOCR + OpenCV`
-- 调度方式：`launchd` 或 `cron`
-- 日志与结果：`SQLite` + 本地截图
-
-适用前提：
-
-- 你能在 Mac 版微信里稳定打开目标小程序。
-- 执行时允许微信保持前台，且机器处于已登录桌面会话。
-- 可以接受它比 Android 真机方案更脆弱。
-
-不利因素：
-
-- 它依赖 macOS 辅助功能权限和窗口焦点控制。
-- 如果微信桌面版页面布局变化，按钮定位会比 Android 端更依赖 OCR/模板。
-- 某些小程序在桌面版可能缺少移动端入口或能力，导致流程不一致。
-
-### 5.5 iPhone 方案是否可行
-
-结论：
-
-- **可以做，但不推荐作为首期主方案。**
-- 如果你已经有 iPhone，并且不希望准备 Android 设备，那么 iPhone 真机 UI 自动化是可行备选。
-- 这里的“可行”是工程上可做，不代表它比 Android 更轻量。
-
-推荐技术栈：
-
-- `Appium 2.x`
-- `XCUITest Driver`
-- `WebDriverAgent`
-- `Python`
-- `Xcode`
-
-前置条件：
-
-- 必须有一台 `Mac` 作为控制端。
-- 必须有一台 **真实 iPhone**，不能依赖 iOS Simulator 跑微信。
-- 设备需要开启 `Developer Mode`，并启用开发相关设置。
-- 需要在 iPhone 上安装并运行 `WebDriverAgentRunner`，这要求本机具备代码签名能力。
-
-优点：
-
-- 运行路径和你真实使用的 iPhone 一致。
-- 如果目标小程序只在移动端能力更完整，iPhone 比 Mac 更接近最终行为。
-
-缺点：
-
-- 环境搭建明显比 Android 复杂。
-- 真机自动化会出现系统层提示，例如“Automation Running”之类的自动化运行标识。
-- 会受到锁屏、密码、系统弹窗、开发者模式、签名失效等更多 iOS 限制。
-- 稳定性和调试效率通常不如 Android + adb。
-
-适用判断：
-
-- 如果你非常明确只想用 iPhone，不想准备 Android，也不接受接口回放的逆向成本，可以做这条路线。
-- 否则，从投入产出比看，Android 仍然更合理。
-
-### 5.6 接口回放方案
-
-结论：
-
-- **接口回放是可行路线，但应按“高收益高维护”的备选方案看待。**
-- 它最适合目标小程序签到接口简单、参数稳定、风控较弱的场景。
-- 如果某个小程序已经确认能稳定抓到签到请求，那么它甚至可能比 UI 自动化更“无界面”。
-
-推荐技术栈：
-
-- `Python 3.11+`
-- `requests` 或 `httpx`
-- `cron`
-- `SQLite`
-- 可选抓包工具：`Charles`、`mitmproxy`、`Proxyman`
-
-核心思路：
-
-1. 在真实设备上完成一次手工签到。
-2. 抓取对应的 HTTP/HTTPS 请求。
-3. 识别签到接口、必要请求头、Cookie、Token、签名参数和请求体。
-4. 把这些参数抽象成配置模板。
-5. 由定时任务按天发起请求，并根据响应判断是否签到成功。
-6. 如果 Token 过期或签名失效，则触发刷新流程或人工介入。
-
-适合的接口特征：
-
-- 只需要短期有效 Cookie/Token。
-- 没有复杂动态签名，或者签名逻辑能稳定复现。
-- 响应结果明确，例如返回 `success`、积分增加、今日已签到等字段。
-
-不适合的接口特征：
-
-- 依赖微信登录态中的动态加密参数。
-- 请求中包含设备指纹、一次性 nonce、时序校验或复杂签名。
-- 后端会做频繁风控或校验客户端环境。
-
-推荐架构：
+## 6. 当前系统架构
 
 ```mermaid
 flowchart LR
-    A[一次性抓包分析] --> B[接口模板配置]
-    B --> C[Token/Cookie 管理]
-    C --> D[定时任务 cron]
-    D --> E[HTTP 请求执行器]
-    E --> F[响应校验]
-    F --> G[SQLite 结果记录]
-    F --> H[失败告警]
+    A[手动抓包 HAR] --> B[extract_har_request.py]
+    B --> C[/tmp/longfor-page-info-request.json]
+    B --> D[/tmp/longfor-clock-request.json]
+
+    E[cron 09:10] --> F[run_longfor_checkin.sh]
+    F --> G[longfor_checkin.py]
+    G --> H[precheck page-info]
+    H --> I{已签到?}
+    I -->|是| J[跳过 clock]
+    I -->|否| K[调用 clock]
+    K --> L[postcheck page-info]
+
+    J --> M[var state]
+    L --> M
+    G --> N[/tmp 主日志]
+    G --> O[macOS 通知]
+
+    P[watchdog cron] --> Q[watch_longfor_cron.py]
+    Q --> R{今日主任务已执行?}
+    R -->|是| S[退出]
+    R -->|否| F
 ```
 
-配置示例：
+## 7. 模块划分
 
-```yaml
-scenario_id: longfor_tianjie_signin_api
-request:
-  method: POST
-  url: https://example.com/signin
-  headers:
-    content-type: application/json
-    user-agent: mobile-wechat
-  body:
-    activityId: "12345"
-auth:
-  cookie_ref: wechat_cookie_longfor
-  token_ref: longfor_signin_token
-success:
-  any_json_path:
-    - $.code == 0
-    - $.message == "今日已签到"
-retry:
-  max_attempts: 1
-```
+### 7.1 HAR 分析与提取
 
-优点：
+- `scripts/analyze_har.py`
+  - 对比 before/after HAR，筛选疑似签到动作接口。
+  - 对敏感 header、token 类字段做脱敏展示。
+- `scripts/extract_har_request.py`
+  - 从 HAR 中按 path 提取某个请求。
+  - 默认脱敏；只有本地生成可执行请求 JSON 时才使用 `--include-secrets`。
+  - 输出文件应放在 `/tmp` 等仓库外位置。
 
-- 真正做到无界面、无前台窗口依赖。
-- 执行速度快，资源消耗低。
-- 部署后更适合长期定时运行。
+### 7.2 请求重放
 
-缺点：
+- `scripts/replay_request.py`
+  - 读取提取出的请求 JSON。
+  - 使用原始 method、url、headers、body 发起 HTTP 请求。
+  - 支持 `--ca-file` 和 `--insecure` 处理代理证书问题。
+  - 输出 HTTP status 和响应体。
 
-- 前期分析成本高。
-- 对每个小程序的适配几乎都是定制化工作。
-- 一旦登录态、签名、协议或风控策略变化，失效概率高。
+### 7.3 签到执行器
 
-适用建议：
+- `scripts/longfor_checkin.py`
+  - 先调用 `page-info` 查询当天状态。
+  - 如果已签到，直接跳过 `clock`。
+  - 如果未签到，调用 `clock`。
+  - 调用后再次用 `page-info` 复查。
+  - 更新本地 state，避免同一天重复通知。
 
-- 先把它作为 **二选一的备选路线**。
-- 只有在某个具体小程序抓包后确认接口稳定时，才建议把该小程序切到接口回放。
-- 更合理的长期架构是：**默认 UI 自动化，个别稳定场景切换为接口回放插件**。
+已签到判断：
 
-## 6. 总体架构
+- `sign_status == 20`
+- 或 `day_received_rewards` 非空
 
-```mermaid
-flowchart LR
-    A[cron 定时触发] --> B[CLI Runner]
-    B --> C[场景配置加载 YAML]
-    B --> D[设备控制层 adb/uiautomator2]
-    D --> E[微信 + 小程序]
-    E --> F[控件选择器]
-    E --> G[OCR/模板匹配]
-    F --> H[结果校验]
-    G --> H
-    H --> I[SQLite 运行记录]
-    H --> J[截图归档]
-    H --> K[失败告警]
-```
+### 7.4 shell wrapper
 
-### 6.1 模块划分
+- `scripts/run_longfor_checkin.sh`
+  - 自定位项目目录，避免仓库迁移后脚本内部路径失效。
+  - 检查两个请求 JSON 是否存在。
+  - 调用 `longfor_checkin.py`。
+  - 记录开始和结束时间，便于 watchdog 识别。
 
-- 调度层：负责按天触发，不维护长驻服务，保持系统简单。
-- 执行层：负责加载场景、管理重试、组织一次完整签到流程。
-- 设备层：负责连接 Android 设备、启动微信、点击、滑动、截图、回到指定页面。
-- 识别层：优先走可重复的控件/文本定位，失败时使用 OCR 或模板匹配补位。
-- 校验层：判断是否签到成功、是否已签到、是否进入异常页。
-- 记录层：保存日志、截图、运行结果、失败原因。
-- 通知层：在失败、登录失效、页面变化时主动提醒人工介入。
+### 7.5 cron watchdog
 
-## 7. 核心执行流程
+- `scripts/watch_longfor_cron.py`
+  - 只检查本地 state 和主任务日志。
+  - 不直接访问 Longfor 接口。
+  - 若当天主任务未执行，则调用同一个 wrapper 补跑。
+- `scripts/check_longfor_cron_health.sh`
+  - watchdog 的 shell 入口。
 
-1. `cron` 在每天指定时间执行签到命令。
-2. Runner 加载目标小程序场景配置和设备配置。
-3. 检查设备在线状态，必要时自动解锁、点亮屏幕并启动微信。
-4. 进入目标小程序。
-5. 按配置依次执行页面动作，例如点击“会员”、点击“去签到”。
-6. 每一步优先使用选择器定位；若失败，则截图后用 OCR 识别文本位置并点击。
-7. 执行完成后校验是否出现“签到成功”“今日已签到”等结果标记。
-8. 保存日志和截图；如果失败则重试，仍失败则发出告警。
+设计意图：
 
-## 8. 场景配置设计
+- 不是高频轮询“是否已签到”。
+- 只检查“今天主 cron 是否执行过”。
+- 电脑休眠错过 09:10 时，10:20 到 23:20 的 watchdog 有机会补跑一次。
 
-建议使用配置驱动的小程序动作描述，避免把具体按钮路径硬编码到执行器中。
+## 8. 核心执行流程
 
-示例：
+### 8.1 初始化或刷新登录态
 
-```yaml
-scenario_id: longfor_tianjie_daily_signin
-platform: wechat_mini_program
-entry:
-  mode: search
-  keyword: 龙湖天街
-steps:
-  - action: tap_text
-    text: 会员
-    timeout_sec: 10
-  - action: tap_text
-    text: 去签到
-    timeout_sec: 10
-success:
-  any_text:
-    - 今日已签到
-    - 签到成功
-retry:
-  max_attempts: 2
-  interval_sec: 5
-artifacts:
-  save_screenshot: true
-```
+1. 手动打开目标小程序，确保登录态正常。
+2. 使用 Proxyman 等工具导出 HAR。
+3. 提取 `clock` 请求到 `/tmp/longfor-clock-request.json`。
+4. 提取 `page-info` 请求到 `/tmp/longfor-page-info-request.json`。
+5. 手动运行 `scripts/run_longfor_checkin.sh` 验证。
 
-设计要点：
+### 8.2 每日主任务
 
-- `entry` 用于描述如何进入小程序，例如搜索、最近使用、收藏入口。
-- `steps` 用于定义页面动作，后续可扩展点击、滑动、等待文本出现、截图等能力。
-- `success` 用于定义成功校验条件，避免只依赖按钮点击本身。
-- `retry` 控制失败重试策略，防止偶发页面卡顿导致误判。
+1. `cron` 在每天 09:10 调用 `scripts/run_longfor_checkin.sh`。
+2. wrapper 检查请求 JSON 是否存在。
+3. `longfor_checkin.py` 先调用 `page-info`。
+4. 若已签到，记录状态并退出。
+5. 若未签到，调用 `clock`。
+6. 再调用 `page-info` 做 postcheck。
+7. 写入 state，输出日志，必要时发送通知。
 
-## 9. 代码仓库规划
+### 8.3 watchdog 补跑
 
-### 9.1 本期涉及的代码仓库
+1. watchdog 从 10:20 到 23:20 每小时运行。
+2. 读取 state 和 `/tmp/longfor-checkin.log`。
+3. 如果发现今天主任务已运行，直接退出。
+4. 如果没有运行记录，调用 `scripts/run_longfor_checkin.sh` 补跑。
 
-本期建议 **只使用 1 个主代码仓库**：
+## 9. 仓库结构
 
-- `daily-checkin-system`：当前仓库，承载方案文档、自动化执行器、场景配置、测试、运行脚本。
-
-结论：
-
-- 当前阶段 **不建议拆成多个仓库**。
-- 原因是需求仍在收敛期，过早拆仓会增加同步和维护成本。
-- 部署脚本、配置模板、测试代码也应先和主仓库放在一起管理。
-
-### 9.2 建议目录结构
+当前实际结构：
 
 ```text
 daily-checkin-system/
-├── prd.md
-├── design-doc.md
-├── src/
-│   ├── cli/
-│   ├── core/
-│   ├── device/
-│   ├── vision/
-│   ├── scenarios/
-│   │   └── wechat/
-│   └── storage/
-├── tests/
-├── assets/
-└── scripts/
+  scripts/
+    analyze_har.py
+    extract_har_request.py
+    replay_request.py
+    longfor_checkin.py
+    run_longfor_checkin.sh
+    watch_longfor_cron.py
+    check_longfor_cron_health.sh
+  tests/
+    test_analyze_har.py
+    test_longfor_checkin.py
+    test_watch_longfor_cron.py
+  README.md
+  AGENTS.md
+  prd.md
+  design-doc.md
+  api-replay-poc-guide.md
+  daily-runbook.md
+  .gitignore
 ```
 
-## 10. 关键技术决策
+本地存在但不上传的内容：
 
-### 10.1 为什么选 Python
+```text
+cron/
+launchd/
+var/
+session-*.md
+operation-log-*.md
+*.har
+*request.json
+*.log
+```
 
-- 自动化生态成熟，适合快速集成 `adb`、`uiautomator2`、OCR、SQLite。
-- 对于 CLI、配置解析、日志处理都足够直接。
-- 首期以“验证可行性”和“低成本迭代”为主，Python 更合适。
+这些内容通常包含本机路径、运行状态、历史操作细节或登录态，不应进入 Git。
 
-### 10.2 为什么选 adb + uiautomator2
+## 10. 数据与日志设计
 
-- `adb` 适合做设备连接、启动应用、截图、输入、点击等底层操作。
-- `uiautomator2` 提供比纯 adb 更强的控件查询与页面操作能力。
-- 如果微信小程序内部控件暴露不稳定，仍可回退到 OCR，不会被单一定位方式卡死。
+### 10.1 state 文件
 
-### 10.3 为什么选 OCR 作为补充而不是主通道
+默认路径：
 
-- OCR 对中文按钮识别友好，但稳定性受截图质量、分辨率、布局影响较大。
-- 因此应优先使用选择器/文本匹配，只有在控件不可见或不可枚举时才使用 OCR。
-- 这样能在准确率和通用性之间取得平衡。
+```text
+var/longfor-checkin-state.json
+```
 
-### 10.4 为什么调度优先使用 cron
+主要字段：
 
-- 当前目标是单机、单设备、按天执行，不需要复杂任务编排平台。
-- `cron` 足够简单、稳定，便于排查问题。
-- 如果后续需要多任务、多设备、多时区，再考虑引入独立调度服务。
+- `last_run_at`：最近一次执行时间。
+- `last_result`：最近一次执行结果。
+- `last_signed_date`：最近确认已签到日期。
+- `success_notification_date`：当天成功通知是否已发送。
+- `failure_notification_date`：当天失败通知是否已发送。
 
-### 10.5 为什么不把 Mac 微信桌面自动化作为首选
+### 10.2 日志
 
-- Mac 端可以作为备选，但它更像桌面 RPA，不是微信提供的稳定自动化接口。
-- Apple 官方文档说明，很多 Mac 应用需要通过辅助功能做 GUI 脚本，这类方案本质上是“模拟鼠标和键盘”。
-- 在当前本机环境中，`/Applications/WeChat.app` 版本 `4.1.7` 未体现出可直接使用的稳定 AppleScript 词典，因此不应假设它具备完整脚本接口。
-- 这意味着 Mac 方案要按“前台 UI 自动化”设计，而不是按“可脚本化应用”设计，稳定性天然弱于 Android 真机控制。
+主任务日志：
 
-### 10.6 为什么不把 iPhone 自动化作为首选
+```text
+/tmp/longfor-checkin.log
+```
 
-- iPhone 自动化通常依赖 `Appium XCUITest + WebDriverAgent`，搭建链路长于 Android。
-- Appium 官方文档显示，真机自动化需要代码签名、设备信任、开发者模式，以及在设备上安装和运行 WDA。
-- 在 iOS 15+ 真机上，自动化运行时还会出现系统级自动化提示，并可能要求额外的安全设置调整。
-- 对当前这个“个人签到工具”场景来说，iPhone 路线能做，但性价比偏低。
+watchdog 日志：
 
-### 10.7 什么时候应该考虑接口回放优先
+```text
+/tmp/longfor-checkin-watchdog.log
+```
 
-- 目标小程序接口已经抓到，且签名和鉴权逻辑简单。
-- 目标场景非常固定，几乎不改版，且只需要少量任务。
-- 你更在意“完全无前台运行”，并愿意承担逆向和维护成本。
-- 如果这些条件不满足，仍应优先 UI 自动化。
+日志只记录状态摘要，不应输出完整 cookie、token 或请求 header。
 
-## 11. 数据与日志设计
+## 11. 安全与合规
 
-- 运行记录：执行时间、场景 ID、设备 ID、成功/失败状态、失败阶段、重试次数。
-- 诊断信息：关键步骤截图、OCR 识别结果、异常堆栈、微信前台页面状态。
-- 存储建议：
-  - 结构化运行记录保存在 `SQLite`
-  - 截图和原始日志保存在本地目录，例如 `artifacts/`
+- 只用于自己的账号。
+- 不做批量化，不做高频调用。
+- 不自动处理验证码、短信、人脸等验证。
+- 真实 HAR 和 request JSON 都视为敏感文件。
+- request JSON 必须保存在仓库外。
+- `.gitignore` 必须覆盖本地运行态、cron、session 记录、operation log、HAR、request JSON、日志和缓存。
+- 上传前用关键词扫描确认候选文件不包含个人路径和真实 token/cookie。
 
-这样设计的好处是：
+## 12. 风险与应对
 
-- 首期部署成本低，不依赖外部数据库。
-- 本地就能排查签到失败原因。
-- 后续若需要接入可视化报表，再把 SQLite 迁移到更正式的数据存储也比较容易。
-
-## 12. 安全与合规考虑
-
-- 仅建议用于个人合法授权账号，不建议做批量化、平台化、高频操作。
-- 微信登录态和可能的敏感配置不应入库到代码仓库，应通过本机环境变量或本地加密文件管理。
-- 不自动处理验证码、短信、人脸等高风险验证流程。
-- 若目标小程序存在明确反自动化限制，需要评估使用风险并保留人工操作替代路径。
-
-## 13. 风险与应对
-
-| 风险 | 表现 | 应对方式 |
+| 风险 | 表现 | 当前应对 |
 | --- | --- | --- |
-| 页面改版 | 按钮位置或文案变化 | 通过 YAML 场景配置调整，减少改代码频率 |
-| 登录态失效 | 微信掉登录、需要重新授权 | 首次登录和异常登录保留人工处理 |
-| OCR 误识别 | 点击错误位置 | 增加区域约束、点击后二次校验、保留截图 |
-| 设备不稳定 | adb 断连、模拟器卡死 | 启动前做健康检查，失败后自动重连或告警 |
-| 风控触发 | 出现异常验证页 | 终止自动执行并通知人工处理 |
+| token/cookie 过期 | 返回未授权、登录失效、风控错误 | 手动打开小程序刷新登录态，重新导出 HAR |
+| 风控 token 失效 | `clock` 或 `page-info` 返回异常 | 重新抓包；若频繁失效，评估 UI 自动化 |
+| 活动参数变化 | `activity_no` 或接口 path 改变 | 重新分析 HAR 并提取新请求 |
+| 服务端响应结构变化 | 无法判断 `sign_status` 或奖励记录 | 更新 `longfor_checkin.py` 的解析逻辑 |
+| 电脑休眠 | 09:10 主任务未执行 | watchdog 在当天后续时段补跑 |
+| cron 路径失效 | 迁移目录后定时任务找不到脚本 | 更新本地 `cron/longfor-checkin.cron` 并重新安装 |
 
-## 14. 分阶段实施建议
+## 13. 后续演进
 
-### Phase 0: 可行性验证
+### 13.1 短期
 
-- 若走 Android 路线，验证 Android 真机或 Android 模拟器上能否稳定打开微信并进入指定小程序。
-- 若走 iPhone 路线，验证 iPhone 真机上的微信是否能被 Appium/XCUITest 稳定驱动，并能打开目标小程序。
-- 若走 Mac 路线，验证 Mac 版微信是否能稳定打开目标小程序，且“会员”“去签到”等关键按钮可被 UI 脚本或 OCR 稳定识别。
-- 若走接口回放路线，验证是否能抓到签到请求，且连续多天重放仍然有效。
-- 验证“会员”“去签到”这两个关键按钮能否通过选择器或 OCR 稳定识别。
-- 产出一份最小可行路径记录。
+- 继续观察 token/cookie 跨天有效期。
+- 记录失败样例，区分登录态失效、风控失效、活动参数变化。
+- 保持 `page-info` 预检查优先，避免每天无条件调用 `clock`。
 
-### Phase 1: MVP
+### 13.2 中期
 
-- 支持单设备、单账号、单小程序每日签到。
-- 完成日志、截图、失败重试、失败通知。
-- 通过 CLI + `cron` 方式稳定运行。
+- 若多个小程序都需要接入，再抽象请求配置格式。
+- 若通知需求增强，可接入飞书或邮件。
+- 若 state 字段明显变复杂，再考虑 SQLite；当前 JSON 足够。
 
-### Phase 2: 可扩展化
+### 13.3 回退到 UI 自动化的条件
 
-- 支持多个小程序场景配置。
-- 支持多个签到任务编排。
-- 增加更完善的健康检查和运维能力。
+满足以下情况之一时，再考虑 Android UI 自动化：
 
-## 15. 本阶段结论
+- token/cookie 每天或每次都需要刷新。
+- 风控 token 无法通过简单抓包稳定复用。
+- 签到接口新增复杂签名或设备指纹。
+- API replay 频繁失败，维护成本超过 UI 自动化。
 
-- 首期主方案：**Python + adb + uiautomator2 + OCR + cron + SQLite**
-- iPhone 备选：**Python + Appium + XCUITest + WebDriverAgent + SQLite**
-- 无 Android 备选：**Python + AppleScript/System Events 或 Hammerspoon + OCR + launchd/cron + SQLite**
-- 接口回放备选：**Python + requests/httpx + 抓包分析 + cron + SQLite**
-- 仓库策略：**本期只保留一个主仓库 `daily-checkin-system`**
-- 产品形态：**无 GUI，纯自动化执行**
-- 实施顺序：**优先 Android；接口回放仅在确认目标接口稳定后再投入**
+如果切换到 UI 自动化，优先级建议：
 
-## 16. 参考材料
+1. Android 真机 + adb/uiautomator2。
+2. Android 模拟器。
+3. macOS 桌面 UI 自动化。
+4. iPhone + Appium/XCUITest。
+
+## 14. 本阶段最终结论
+
+当前最终选型：
+
+- 主方案：**Python 标准库 + API replay + HAR request JSON + cron + watchdog + 本地 JSON state**
+- HTTP 执行：**`urllib`，不依赖第三方 Python 包**
+- 定时执行：**主 cron 每天 09:10，watchdog 当天后续每小时补跑检查**
+- 成功判断：**`page-info` 的 `sign_status=20` 或 `day_received_rewards` 非空**
+- 动作调用策略：**先查状态，未签到才调用 `clock`，调用后再复查**
+- 敏感数据策略：**HAR、request JSON、日志、state、cron 和 session 记录不上传 Git**
+- 仓库策略：**保留一个主仓库 `daily-checkin-system`，上传通用脚本、测试和文档**
+
+不再作为当前首期选型：
+
+- **Python + adb + uiautomator2 + OCR + SQLite** 不是当前主方案。
+- **Appium/XCUITest** 不是当前主方案。
+- **macOS 桌面 RPA** 不是当前主方案。
+- **YAML 场景配置和 SQLite 结果库** 暂不实现。
+
+实施顺序：
+
+1. 继续运行当前 API replay 方案。
+2. token 或风控失效时，人工刷新登录态并重新提取请求。
+3. 只有当接口回放长期不可维护时，再启动 UI 自动化备选方案。
+
+## 15. 参考材料
 
 - 需求文档：[[prd]]
+- 接口回放 PoC：[[api-replay-poc-guide]]
+- 运行手册：[[daily-runbook]]
 - `autosign` 仓库：<https://github.com/karma617/autosign>
-- Apple 官方文档，Mac GUI Scripting：<https://developer.apple.com/library/archive/documentation/LanguagesUtilities/Conceptual/MacAutomationScriptingGuide/AutomatetheUserInterface.html>
-- Apple 官方文档，XCUIAutomation：<https://developer.apple.com/documentation/xcuiautomation>
-- Appium XCUITest Driver：<https://appium.github.io/appium.io/docs/en/drivers/ios-xcuitest/>
-- Appium Real Device Configuration：<https://appium.github.io/appium-xcuitest-driver/6.0/preparation/real-device-config/>
-- Appium Troubleshooting：<https://appium.github.io/appium-xcuitest-driver/7.1/guides/troubleshooting/>
