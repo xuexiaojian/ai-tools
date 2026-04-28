@@ -1,0 +1,16 @@
+.DS_Store
+__pycache__/
+*.pyc
+/var/
+*.log
+*.har
+*.curl
+*.request.json
+*request.json
+*cookie*
+*token*
+/cron/
+/launchd/
+/session-*.md
+/operation-log-*.md
+/IMG_*.png
