@@ -35,11 +35,11 @@ daily-checkin-system/
 
 真实 HAR、cookie、token、风控参数都不应该进入仓库。
 
-默认使用的敏感输入放在 `/tmp`：
+默认使用的敏感输入放在本机忽略目录 `proxy_data/`：
 
 ```text
-/tmp/longfor-clock-request.json
-/tmp/longfor-page-info-request.json
+proxy_data/longfor-clock-request.json
+proxy_data/longfor-page-info-request.json
 ```
 
 这些文件来自真实抓包，包含登录态。重新抓包或刷新登录态后，重新提取这两个文件即可。
@@ -61,7 +61,7 @@ daily-checkin-system/
 python3 scripts/extract_har_request.py /path/to/before-and-after-signin.har \
   --path /lmarketing-task-api-mvc-prod/openapi/task/v1/signature/clock \
   --include-secrets \
-  --output /tmp/longfor-clock-request.json
+  --output proxy_data/longfor-clock-request.json
 ```
 
 再提取签到状态查询请求：
@@ -70,7 +70,7 @@ python3 scripts/extract_har_request.py /path/to/before-and-after-signin.har \
 python3 scripts/extract_har_request.py /path/to/before-and-after-signin.har \
   --path /lmarketing-task-api-mvc-prod/openapi/task/v1/signature/page-info \
   --include-secrets \
-  --output /tmp/longfor-page-info-request.json
+  --output proxy_data/longfor-page-info-request.json
 ```
 
 手动执行一次完整流程：
@@ -119,10 +119,10 @@ python3 -m unittest discover -s tests
 
 ## 日志和状态
 
-主任务日志：
+主任务日志按天保存，默认保留最近 7 天：
 
 ```bash
-tail -100 /tmp/longfor-checkin.log
+tail -100 var/logs/longfor-checkin-$(date +%F).log
 ```
 
 watchdog 日志：
@@ -143,7 +143,7 @@ var/longfor-checkin-state.json
 
 ### 报 token、未授权或风控错误
 
-先手动打开小程序刷新登录态，再重新导出 HAR，并重新生成 `/tmp/longfor-clock-request.json` 和 `/tmp/longfor-page-info-request.json`。
+先手动打开小程序刷新登录态，再重新导出 HAR，并重新生成 `proxy_data/longfor-clock-request.json` 和 `proxy_data/longfor-page-info-request.json`。
 
 ### 报 TLS 证书错误
 
@@ -155,7 +155,7 @@ var/longfor-checkin-state.json
 
 ```bash
 crontab -l
-tail -100 /tmp/longfor-checkin.log
+tail -100 var/logs/longfor-checkin-$(date +%F).log
 tail -100 /tmp/longfor-checkin-watchdog.log
 ```
 
@@ -196,11 +196,11 @@ daily-checkin-system/
 
 Real HAR files, cookies, tokens, and risk-control parameters must not be committed.
 
-By default, sensitive replay inputs are stored under `/tmp`:
+By default, sensitive replay inputs are stored under the local ignored `proxy_data/` directory:
 
 ```text
-/tmp/longfor-clock-request.json
-/tmp/longfor-page-info-request.json
+proxy_data/longfor-clock-request.json
+proxy_data/longfor-page-info-request.json
 ```
 
 These files are derived from real captured traffic and contain login state. When the login state expires, capture a fresh HAR and regenerate both files.
@@ -222,7 +222,7 @@ Extract the sign-in action request from a HAR file:
 python3 scripts/extract_har_request.py /path/to/before-and-after-signin.har \
   --path /lmarketing-task-api-mvc-prod/openapi/task/v1/signature/clock \
   --include-secrets \
-  --output /tmp/longfor-clock-request.json
+  --output proxy_data/longfor-clock-request.json
 ```
 
 Extract the status query request:
@@ -231,7 +231,7 @@ Extract the status query request:
 python3 scripts/extract_har_request.py /path/to/before-and-after-signin.har \
   --path /lmarketing-task-api-mvc-prod/openapi/task/v1/signature/page-info \
   --include-secrets \
-  --output /tmp/longfor-page-info-request.json
+  --output proxy_data/longfor-page-info-request.json
 ```
 
 Run the full flow manually:
@@ -280,10 +280,10 @@ python3 -m unittest discover -s tests
 
 ## Logs and State
 
-Main job log:
+Main job logs are written per day. By default, the latest 7 days are retained:
 
 ```bash
-tail -100 /tmp/longfor-checkin.log
+tail -100 var/logs/longfor-checkin-$(date +%F).log
 ```
 
 Watchdog log:
@@ -304,7 +304,7 @@ var/longfor-checkin-state.json
 
 ### Token, unauthorized, or risk-control errors
 
-Open the Mini Program manually to refresh the login state, export a fresh HAR, then regenerate `/tmp/longfor-clock-request.json` and `/tmp/longfor-page-info-request.json`.
+Open the Mini Program manually to refresh the login state, export a fresh HAR, then regenerate `proxy_data/longfor-clock-request.json` and `proxy_data/longfor-page-info-request.json`.
 
 ### TLS certificate errors
 
@@ -316,7 +316,7 @@ Check:
 
 ```bash
 crontab -l
-tail -100 /tmp/longfor-checkin.log
+tail -100 var/logs/longfor-checkin-$(date +%F).log
 tail -100 /tmp/longfor-checkin-watchdog.log
 ```
 

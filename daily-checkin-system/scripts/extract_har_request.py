@@ -8,10 +8,11 @@ Examples:
     python3 scripts/extract_har_request.py flow.har \
       --path /lmarketing-task-api-mvc-prod/openapi/task/v1/signature/clock \
       --include-secrets \
-      --output /tmp/longfor-clock-request.json
+      --output proxy_data/longfor-clock-request.json
 
 By default sensitive header values are redacted. Use --include-secrets only when
-writing to a private local path outside the repository.
+writing to a private local path outside the repository or an ignored local
+secret directory such as proxy_data/.
 """
 
 from __future__ import annotations
