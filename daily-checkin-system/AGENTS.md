@@ -3,7 +3,7 @@
 ## Project Structure & Module Organization
 This repository contains a small Python-based daily check-in automation for Longfor. Keep runnable scripts in `scripts/`, cron templates in `cron/`, tests in `tests/`, and operational notes in root-level Markdown files such as `daily-runbook.md`, `design-doc.md`, and `operation-log-*.md`. Runtime state belongs in `var/` and should not contain secrets.
 
-Sensitive replay inputs such as `/tmp/longfor-clock-request.json` and `/tmp/longfor-page-info-request.json` must stay outside the repository. HAR files and extracted request JSON contain login state and risk-control tokens.
+Sensitive replay inputs live in the ignored local `proxy_data/` directory by default, for example `proxy_data/longfor-clock-request.json` and `proxy_data/longfor-page-info-request.json`. HAR files and extracted request JSON contain login state and risk-control tokens and must never be committed.
 
 ## Build, Test, and Development Commands
 Use simple Python and shell commands:

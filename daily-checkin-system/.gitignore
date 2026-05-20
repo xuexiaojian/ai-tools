@@ -9,6 +9,7 @@ __pycache__/
 *request.json
 *cookie*
 *token*
+/proxy_data/
 /cron/
 /launchd/
 /session-*.md

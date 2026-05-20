@@ -2,10 +2,11 @@
 """Replay a captured HTTP request stored as JSON.
 
 Command:
-    python3 scripts/replay_request.py /tmp/longfor-clock-request.json
+    python3 scripts/replay_request.py proxy_data/longfor-clock-request.json
 
 The JSON can be produced by scripts/extract_har_request.py with
---include-secrets. Keep that JSON outside the repository.
+--include-secrets. Keep that JSON outside the repository or under an ignored
+local secret directory such as proxy_data/.
 """
 
 from __future__ import annotations

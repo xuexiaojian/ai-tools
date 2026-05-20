@@ -3,8 +3,8 @@
 
 Command:
     python3 scripts/longfor_checkin.py \
-      --page-info-request /tmp/longfor-page-info-request.json \
-      --clock-request /tmp/longfor-clock-request.json
+      --page-info-request proxy_data/longfor-page-info-request.json \
+      --clock-request proxy_data/longfor-clock-request.json
 """
 
 from __future__ import annotations

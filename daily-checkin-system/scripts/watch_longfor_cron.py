@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from datetime import date, datetime
@@ -63,12 +64,16 @@ def notify(args: argparse.Namespace, title: str, message: str) -> None:
 
 def run_catchup(args: argparse.Namespace) -> int:
     args.log_file.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["LONGFOR_DAILY_LOG_ACTIVE"] = "1"
+    env["LONGFOR_DAILY_LOG_FILE"] = str(args.log_file)
     with args.log_file.open("a", encoding="utf-8") as log:
         completed = subprocess.run(
             ["/bin/sh", str(args.job_script)],
             stdout=log,
             stderr=subprocess.STDOUT,
             check=False,
+            env=env,
         )
     return completed.returncode
 
@@ -104,7 +109,7 @@ def main() -> int:
     exit_code = run_catchup(args)
     print(f"catch-up exit={exit_code}")
     if exit_code != 0:
-        notify(args, "龙湖签到补跑失败", f"exit={exit_code}，请检查 /tmp/longfor-checkin.log")
+        notify(args, "龙湖签到补跑失败", f"exit={exit_code}，请检查 {args.log_file}")
     return exit_code
 
 
